@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=sc-tui
+GenericName=SoundCloud TUI Player
+Comment=Лёгкий терминальный плеер SoundCloud с 3D-обложками и визуализатором
+Exec=alacritty -e sc-tui
+Icon=multimedia-audio-player
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=soundcloud;music;player;tui;audio;
+StartupNotify=false
