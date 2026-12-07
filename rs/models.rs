@@ -251,24 +251,51 @@ impl VizStyle {
 /// Split-view layout orientation (`w` key).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LayoutMode {
-    /// Reference layout: 38% left player deck + 62% right library
-    Reference,
-    /// Classic layout: 65% left track list + 35% right cover + bottom player bar
-    Classic,
+    /// Player deck on the left (~40%), track library on the right (~60%)
+    #[serde(alias = "Reference")]
+    DeckLeft,
+    /// Wide track list on the left (65%), cover on the right (35%), full-width bottom player bar
+    #[serde(alias = "Classic")]
+    BottomBar,
 }
 
 impl LayoutMode {
     pub fn toggle(self) -> Self {
         match self {
-            Self::Reference => Self::Classic,
-            Self::Classic => Self::Reference,
+            Self::DeckLeft => Self::BottomBar,
+            Self::BottomBar => Self::DeckLeft,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Reference => "реф",
-            Self::Classic => "класс",
+            Self::DeckLeft => "слева",
+            Self::BottomBar => "снизу",
+        }
+    }
+}
+
+/// Target controlled by global Niri volume hotkeys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GlobalVolumeTarget {
+    /// Controls system PipeWire volume via Noctalia (`noctalia msg volume-up/down/mute`) + native OSD
+    System,
+    /// Controls sc-tui MPRIS player volume (`playerctl -p sc_tui ...`) with fallback to Noctalia
+    Player,
+}
+
+impl GlobalVolumeTarget {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::System => Self::Player,
+            Self::Player => Self::System,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "Система (Noctalia)",
+            Self::Player => "Плеер (sc-tui)",
         }
     }
 }

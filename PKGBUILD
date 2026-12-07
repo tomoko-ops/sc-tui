@@ -11,6 +11,8 @@ makedepends=('cargo')
 optdepends=(
   'alacritty: terminal emulator used by sc-tui.desktop'
   'pipewire-pulse: real-time audio spectrum visualizer via parec'
+  'niri: global volume hotkeys and window focus via Noctalia/MPRIS2'
+  'playerctl: optional per-player global volume target'
 )
 options=('!lto')
 

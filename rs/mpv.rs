@@ -114,7 +114,6 @@ impl MpvController {
         let _ = self.cmd_tx.send(MpvCommand::TogglePause);
     }
 
-    #[allow(dead_code)]
     pub fn set_pause(&self, paused: bool) {
         let _ = self.cmd_tx.send(MpvCommand::SetPause(paused));
     }
@@ -133,7 +132,6 @@ impl MpvController {
             .send(MpvCommand::SetVolume(volume.clamp(0.0, 100.0)));
     }
 
-    #[allow(dead_code)]
     pub fn stop(&self) {
         let _ = self.cmd_tx.send(MpvCommand::Stop);
     }

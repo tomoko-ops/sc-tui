@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::models::{Axis3D, LayoutMode, QualityMode, VizStyle};
+use crate::models::{Axis3D, GlobalVolumeTarget, LayoutMode, QualityMode, VizStyle};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -16,6 +16,16 @@ pub struct Config {
     pub cookies_browser: Option<String>,
     /// Default startup volume (0..100)
     pub default_volume: f64,
+    /// Show Noctalia volume OSD popup when changing volume inside sc-tui or via MPRIS
+    pub noctalia_osd: bool,
+    /// Global Niri hotkey to raise volume anywhere (e.g. "Alt+Shift+Equal")
+    pub global_vol_up: String,
+    /// Global Niri hotkey to lower volume anywhere (e.g. "Alt+Shift+Minus")
+    pub global_vol_down: String,
+    /// Global Niri hotkey to mute/toggle anywhere (e.g. "Alt+Shift+M")
+    pub global_vol_mute: String,
+    /// Target controlled by global volume hotkeys: "System" (Noctalia) or "Player" (sc-tui)
+    pub global_vol_target: GlobalVolumeTarget,
     /// Maximum size of temporary local audio cache (`~/.cache/sc-tui/audio/`) in MiB (0 = unlimited)
     pub audio_cache_max_mb: u64,
     /// Path to mpv Unix IPC socket
@@ -40,6 +50,11 @@ impl Default for Config {
             username: String::new(),
             cookies_browser: None,
             default_volume: 75.0,
+            noctalia_osd: true,
+            global_vol_up: "Alt+Shift+Equal".to_string(),
+            global_vol_down: "Alt+Shift+Minus".to_string(),
+            global_vol_mute: "Alt+Shift+M".to_string(),
+            global_vol_target: GlobalVolumeTarget::System,
             audio_cache_max_mb: 512,
             mpv_socket: "/tmp/sc-tui-mpv.sock".to_string(),
             extra_playlists: Vec::new(),
@@ -47,7 +62,7 @@ impl Default for Config {
             axis_3d: Axis3D::Orbit3D,
             quality: QualityMode::UltraSextant3D,
             visualizer: VizStyle::Bars,
-            layout: LayoutMode::Reference,
+            layout: LayoutMode::DeckLeft,
         }
     }
 }
@@ -136,6 +151,17 @@ username = "{username}"
 # Начальная громкость mpv (0..100)
 default_volume = {volume:.0}
 
+# Показывать всплывающий OSD-индикатор громкости Noctalia при изменении звука
+noctalia_osd = {noctalia_osd}
+
+# Глобальные горячие клавиши громкости в Niri (работают в любом окне; настраиваются также по `c`)
+global_vol_up = "{vol_up}"
+global_vol_down = "{vol_down}"
+global_vol_mute = "{vol_mute}"
+
+# Цель глобальных клавиш: "System" (системный звук Noctalia + OSD) или "Player" (громкость sc-tui)
+global_vol_target = "{vol_target:?}"
+
 # Максимальный размер временного кеша прослушанных треков в ~/.cache/sc-tui/audio/ (МБ, 0 = без лимита)
 audio_cache_max_mb = {audio_cache_mb}
 
@@ -157,12 +183,17 @@ quality = "{quality:?}"
 # Стиль визуализатора: "Bars", "Mirror", "Wave", "Off"
 visualizer = "{viz:?}"
 
-# Режим разметки: "Reference", "Classic"
+# Режим разметки: "DeckLeft" (плеер слева), "BottomBar" (плеер снизу)
 layout = "{layout:?}"
 "#,
             username = self.clean_username(),
             browser_line = browser_line,
             volume = self.default_volume.clamp(0.0, 100.0),
+            noctalia_osd = self.noctalia_osd,
+            vol_up = self.global_vol_up,
+            vol_down = self.global_vol_down,
+            vol_mute = self.global_vol_mute,
+            vol_target = self.global_vol_target,
             audio_cache_mb = self.audio_cache_max_mb,
             socket = self.mpv_socket,
             speed = self.rotation_speed,
@@ -213,5 +244,29 @@ mod tests {
         .unwrap();
         assert_eq!(cfg2.clean_username(), "my-slug");
         assert_eq!(cfg2.cookies_arg().as_deref(), Some("firefox"));
+        assert!(cfg2.noctalia_osd);
+        assert_eq!(cfg2.global_vol_up, "Alt+Shift+Equal");
+        assert_eq!(cfg2.global_vol_down, "Alt+Shift+Minus");
+        assert_eq!(cfg2.global_vol_mute, "Alt+Shift+M");
+        assert_eq!(cfg2.global_vol_target, GlobalVolumeTarget::System);
+    }
+
+    #[test]
+    fn parses_custom_global_volume_and_noctalia_fields() {
+        let cfg: Config = toml::from_str(
+            r#"
+            noctalia_osd = false
+            global_vol_up = "Mod+Shift+Plus"
+            global_vol_down = "Mod+Shift+Minus"
+            global_vol_mute = "Alt+Shift+0"
+            global_vol_target = "Player"
+            "#,
+        )
+        .unwrap();
+        assert!(!cfg.noctalia_osd);
+        assert_eq!(cfg.global_vol_up, "Mod+Shift+Plus");
+        assert_eq!(cfg.global_vol_down, "Mod+Shift+Minus");
+        assert_eq!(cfg.global_vol_mute, "Alt+Shift+0");
+        assert_eq!(cfg.global_vol_target, GlobalVolumeTarget::Player);
     }
 }

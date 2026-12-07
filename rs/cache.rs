@@ -282,6 +282,29 @@ impl CacheManager {
         image::load_from_memory(&bytes).ok()
     }
 
+    /// Resolve a reliable HD `mpris:artUrl` (`file://...` from local disk cache if already downloaded,
+    /// using an image extension so Noctalia/Qt image loaders detect the format immediately,
+    /// otherwise a crisp `-t500x500` or raw SoundCloud URL).
+    pub fn mpris_cover_uri(&self, track_id: &str, raw_url: Option<&str>) -> Option<String> {
+        let img_path = self.cover_path(track_id);
+        if img_path.exists() {
+            if let Some(ext_path) = ensure_typed_cover_link(&self.covers_dir, track_id, &img_path) {
+                return Some(format!("file://{}", ext_path.display()));
+            }
+            return Some(format!("file://{}", img_path.display()));
+        }
+
+        let raw = raw_url?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let candidates = build_max_quality_urls(raw);
+        if let Some(t500) = candidates.iter().find(|u| u.contains("-t500x500.")) {
+            return Some(t500.clone());
+        }
+        Some(raw.to_string())
+    }
+
     /// Fetch maximum-quality cover art (checks local disk cache first, then upgrades SoundCloud
     /// artwork URL to `-original` / `-t500x500` before falling back to the raw URL).
     pub async fn get_or_fetch_cover(
@@ -472,6 +495,27 @@ fn prune_audio_dir(dir: &Path, max_bytes: u64, keep_path: Option<&Path>) {
     }
 }
 
+fn ensure_typed_cover_link(covers_dir: &Path, track_id: &str, img_path: &Path) -> Option<PathBuf> {
+    use std::io::Read;
+    let mut f = fs::File::open(img_path).ok()?;
+    let mut header = [0u8; 12];
+    let n = f.read(&mut header).ok()?;
+    let ext = if n >= 4 && &header[..4] == b"\x89PNG" {
+        "png"
+    } else if n >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        "jpg"
+    };
+    let typed = covers_dir.join(format!("{}.{ext}", sanitize_key(track_id)));
+    if !typed.exists() {
+        if fs::hard_link(img_path, &typed).is_err() {
+            let _ = fs::copy(img_path, &typed);
+        }
+    }
+    typed.exists().then_some(typed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,6 +551,31 @@ mod tests {
         prune_audio_dir(&dir, 8000, Some(&f_new));
         assert!(!f_old.exists(), "oldest cached audio should be evicted");
         assert!(f_new.exists(), "newest cached audio should remain");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_mpris_cover_uri_from_cache_or_t500() {
+        let dir = std::env::temp_dir().join("sc_tui_mpris_cover_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let img_path = dir.join("12345.img");
+        fs::write(&img_path, b"\x89PNG\r\n\x1a\n0000").unwrap();
+        let linked = ensure_typed_cover_link(&dir, "12345", &img_path).unwrap();
+        assert!(linked.to_string_lossy().ends_with("12345.png"));
+        assert!(linked.exists());
+
+        let cache = CacheManager::new().unwrap();
+        let fallback = cache.mpris_cover_uri(
+            "nonexistent_track_xyz_999",
+            Some("https://i1.sndcdn.com/artworks-abc-large.jpg"),
+        );
+        assert_eq!(
+            fallback.as_deref(),
+            Some("https://i1.sndcdn.com/artworks-abc-t500x500.jpg")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -46,8 +46,8 @@ pub fn render(f: &mut Frame<'_>, app: &mut App) {
         .split(area);
 
     match app.layout_mode {
-        LayoutMode::Reference => render_reference_layout(f, app, outer[0]),
-        LayoutMode::Classic => render_classic_layout(f, app, outer[0]),
+        LayoutMode::DeckLeft => render_deck_left_layout(f, app, outer[0]),
+        LayoutMode::BottomBar => render_bottom_bar_layout(f, app, outer[0]),
     }
 
     render_horizontal_divider(f, outer[1]);
@@ -61,10 +61,10 @@ pub fn render(f: &mut Frame<'_>, app: &mut App) {
     }
 }
 
-/// Reference screenshot layout:
-/// Left (~39%): tabs + visual mode hints + 3D rotating HD cover + live visualizer + track info + transport + progress bar
-/// Right (~61%): search/filter bar + F1/F2/F3 sub-tabs + scrollable list with mini-icons
-fn render_reference_layout(f: &mut Frame<'_>, app: &mut App, area: Rect) {
+/// Deck-left layout (default):
+/// Left (~40%): tabs + visual mode hints + 3D rotating HD cover + live visualizer + track info + transport + progress bar
+/// Right (~60%): search/filter bar + F1/F2/F3 sub-tabs + scrollable list with mini-icons
+fn render_deck_left_layout(f: &mut Frame<'_>, app: &mut App, area: Rect) {
     let left_pct = if area.width >= 115 { 40 } else { 44 };
     let cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -80,9 +80,9 @@ fn render_reference_layout(f: &mut Frame<'_>, app: &mut App, area: Rect) {
     render_library_pane(f, app, cols[2]);
 }
 
-/// Classic layout (toggle with `w`):
+/// Bottom-bar layout (toggle with `w`):
 /// Top tabs | Split 65% left track list / 35% right 3D cover & info | Bottom full-width player bar
-fn render_classic_layout(f: &mut Frame<'_>, app: &mut App, area: Rect) {
+fn render_bottom_bar_layout(f: &mut Frame<'_>, app: &mut App, area: Rect) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -1228,12 +1228,39 @@ fn render_footer(f: &mut Frame<'_>, app: &App, area: Rect) {
     );
 }
 
+fn settings_text_line<'a>(label: &'a str, val: &'a str, active: bool) -> Line<'a> {
+    Line::from(vec![
+        Span::styled(
+            format!(" {} {:<21}", if active { "▸" } else { " " }, label),
+            Style::default().fg(if active { ACCENT } else { TEXT_DIM }),
+        ),
+        Span::styled(val, Style::default().fg(TEXT_BRIGHT)),
+        Span::styled(if active { "▌" } else { "" }, Style::default().fg(ACCENT)),
+    ])
+}
+
+fn settings_toggle_line<'a>(label: &'a str, val: &'a str, active: bool) -> Line<'a> {
+    Line::from(vec![
+        Span::styled(
+            format!(" {} {:<21}", if active { "▸" } else { " " }, label),
+            Style::default().fg(if active { ACCENT } else { TEXT_DIM }),
+        ),
+        Span::styled(
+            val,
+            Style::default()
+                .fg(if active { ACCENT_SOFT } else { TEXT_BRIGHT })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  (←/→ переключить)", Style::default().fg(TEXT_DIM)),
+    ])
+}
+
 fn render_settings_modal(f: &mut Frame<'_>, app: &App, area: Rect) {
-    let modal = centered_rect(58, 12, area);
+    let modal = centered_rect(68, 22, area);
     f.render_widget(Clear, modal);
 
     let block = Block::default()
-        .title(" Настройки SoundCloud (sc-tui) ")
+        .title(" Настройки sc-tui (SoundCloud · Niri · Noctalia) ")
         .title_style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -1243,46 +1270,86 @@ fn render_settings_modal(f: &mut Frame<'_>, app: &App, area: Rect) {
     let inner = block.inner(modal);
     f.render_widget(block, modal);
 
-    let user_active = app.settings_field == SettingsField::Username;
-    let browser_active = app.settings_field == SettingsField::Browser;
+    let osd_label = if app.settings_noctalia_osd {
+        "Включен (Noctalia)"
+    } else {
+        "Выключен"
+    };
 
-    let lines = vec![
+    let mut lines = vec![
         Line::raw(""),
-        Line::from(vec![
-            Span::styled(
-                if user_active { " ▸ Ник SoundCloud: " } else { "   Ник SoundCloud: " },
-                Style::default().fg(if user_active { ACCENT } else { TEXT_DIM }),
-            ),
-            Span::styled(&app.settings_username, Style::default().fg(TEXT_BRIGHT)),
-            Span::styled(if user_active { "▌" } else { "" }, Style::default().fg(ACCENT)),
-        ]),
+        settings_text_line(
+            "Ник SoundCloud:",
+            &app.settings_username,
+            app.settings_field == SettingsField::Username,
+        ),
         Line::from(Span::styled(
-            "     (из https://soundcloud.com/<username>/likes)",
+            "   (slug из https://soundcloud.com/<username>/likes)",
+            Style::default().fg(TEXT_DIM),
+        )),
+        settings_text_line(
+            "Браузер cookies:",
+            &app.settings_browser,
+            app.settings_field == SettingsField::Browser,
+        ),
+        Line::from(Span::styled(
+            "   (firefox / chromium / brave — пусто для публичного профиля)",
             Style::default().fg(TEXT_DIM),
         )),
         Line::raw(""),
-        Line::from(vec![
-            Span::styled(
-                if browser_active { " ▸ Браузер cookies: " } else { "   Браузер cookies: " },
-                Style::default().fg(if browser_active { ACCENT } else { TEXT_DIM }),
-            ),
-            Span::styled(&app.settings_browser, Style::default().fg(TEXT_BRIGHT)),
-            Span::styled(if browser_active { "▌" } else { "" }, Style::default().fg(ACCENT)),
-        ]),
         Line::from(Span::styled(
-            "     (firefox / chromium / brave — пусто, если профиль публичный)",
+            " ── Глобальный звук (работает в любом окне Niri) ──────────",
+            Style::default().fg(ACCENT_SOFT),
+        )),
+        settings_text_line(
+            "Громкость +:",
+            &app.settings_vol_up,
+            app.settings_field == SettingsField::GlobalVolUp,
+        ),
+        settings_text_line(
+            "Громкость -:",
+            &app.settings_vol_down,
+            app.settings_field == SettingsField::GlobalVolDown,
+        ),
+        settings_text_line(
+            "Mute / Пауза:",
+            &app.settings_vol_mute,
+            app.settings_field == SettingsField::GlobalVolMute,
+        ),
+        Line::from(Span::styled(
+            "   (формат Niri: Alt+Shift+Equal, Alt+Shift+Minus, Mod+Shift+M)",
             Style::default().fg(TEXT_DIM),
         )),
+        settings_toggle_line(
+            "Цель хоткеев:",
+            app.settings_vol_target.label(),
+            app.settings_field == SettingsField::GlobalVolTarget,
+        ),
+        settings_toggle_line(
+            "Noctalia OSD:",
+            osd_label,
+            app.settings_field == SettingsField::NoctaliaOsd,
+        ),
         Line::raw(""),
-        Line::from(vec![
-            Span::styled("   Tab", Style::default().fg(ACCENT_SOFT)),
+    ];
+
+    if app.is_error_status {
+        lines.push(Line::from(Span::styled(
+            format!(" ✖ {}", truncate_str(&app.status_message, inner.width.saturating_sub(4) as usize)),
+            Style::default().fg(ERR_COLOR),
+        )));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled("   Tab/↑↓", Style::default().fg(ACCENT_SOFT)),
             Span::styled(" поле   ", Style::default().fg(TEXT_DIM)),
+            Span::styled("←/→", Style::default().fg(ACCENT_SOFT)),
+            Span::styled(" выбор   ", Style::default().fg(TEXT_DIM)),
             Span::styled("Enter", Style::default().fg(ACCENT_SOFT)),
-            Span::styled(" сохранить и загрузить   ", Style::default().fg(TEXT_DIM)),
+            Span::styled(" применить (Niri + конфиг)   ", Style::default().fg(TEXT_DIM)),
             Span::styled("Esc", Style::default().fg(ACCENT_SOFT)),
             Span::styled(" отмена", Style::default().fg(TEXT_DIM)),
-        ]),
-    ];
+        ]));
+    }
 
     f.render_widget(
         Paragraph::new(lines).style(Style::default().bg(Color::Reset)),
@@ -1291,7 +1358,7 @@ fn render_settings_modal(f: &mut Frame<'_>, app: &App, area: Rect) {
 }
 
 fn render_help_modal(f: &mut Frame<'_>, area: Rect) {
-    let modal = centered_rect(64, 22, area);
+    let modal = centered_rect(76, 24, area);
     f.render_widget(Clear, modal);
 
     let block = Block::default()
@@ -1314,17 +1381,19 @@ fn render_help_modal(f: &mut Frame<'_>, area: Rect) {
         ("Space", "Пауза / Воспроизведение"),
         ("n / p", "Следующий / Предыдущий трек"),
         ("← / →", "Перемотка на ±5 секунд (также клик по шкале)"),
-        ("+ / -", "Громкость ±5%"),
+        ("+ / -", "Громкость плеера ±5% (+ OSD Noctalia)"),
         ("s / l", "Переключить Shuffle / Repeat (выкл → все → один)"),
         ("v", "Режим 3D-вращения обложки (3d ось / Y-круг / наклон / статика)"),
         ("g", "Качество обложки (uhd 2×3 секстанты / hd 2×2 / std / 2D)"),
         ("e", "Стиль аудиовизуализатора (Столбики / Зеркало / Волна / Выкл)"),
-        ("w  или  Shift+Tab", "Переключить компоновку (Референс / Классика 65/35)"),
+        ("w  или  Shift+Tab", "Переключить вид (Плеер слева / Плеер снизу)"),
         ("o", "Сортировка списка (порядок / артист / название / длительность)"),
         ("/", "Быстрый фильтр по списку (в Поиске — поиск в SoundCloud)"),
         ("r", "Принудительно обновить список треков из SoundCloud"),
         ("d", "Скачать выбранный трек в локальный аудио-кеш (~/.cache/sc-tui/audio)"),
-        ("c / ? / q", "Настройки профиля / Справка / Выход (+ завершить mpv)"),
+        ("c", "Настройки: профиль, глобальные хоткеи звука Niri, Noctalia OSD"),
+        ("MPRIS2 / Noctalia", "Виджет плеера с обложкой, медиаклавиши и клик-фокус окна"),
+        ("? / q", "Справка / Выход (+ завершить фоновый mpv)"),
     ];
 
     let lines: Vec<Line<'_>> = help_rows
@@ -1475,20 +1544,32 @@ mod tests {
         app.quality_mode = QualityMode::RatatuiImage;
         terminal.draw(|f| render(f, &mut app)).unwrap();
 
-        // 3) Classic 65/35 layout
+        // 3) Bottom-bar 65/35 layout
         app.quality_mode = QualityMode::UltraSextant3D;
-        app.layout_mode = LayoutMode::Classic;
+        app.layout_mode = LayoutMode::BottomBar;
         terminal.draw(|f| render(f, &mut app)).unwrap();
 
         // 4) Settings & Help modals
         app.input_mode = InputMode::Settings;
         terminal.draw(|f| render(f, &mut app)).unwrap();
+        let settings_text: String = (0..34)
+            .map(|y| {
+                (0..120)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            settings_text.contains("Alt+Shift+Equal"),
+            "expected global volume hotkey in settings modal"
+        );
         app.input_mode = InputMode::Help;
         terminal.draw(|f| render(f, &mut app)).unwrap();
 
         // 5) Empty list with yt-dlp stderr error renders the error instead of "Список пуст"
         app.input_mode = InputMode::Normal;
-        app.layout_mode = LayoutMode::Reference;
+        app.layout_mode = LayoutMode::DeckLeft;
         app.likes.clear();
         app.last_error = Some(
             "Ошибка yt-dlp (код 1):\nERROR: [soundcloud:user] demo-user: HTTP Error 404: Not Found"

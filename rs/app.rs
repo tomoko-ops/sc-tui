@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use image::DynamicImage;
@@ -15,10 +15,12 @@ use crate::audio_viz::{AudioVisualizer, NUM_BARS, detect_audio_device};
 use crate::cache::CacheManager;
 use crate::config::Config;
 use crate::models::{
-    Axis3D, LayoutMode, MainTab, MiniCover, PlayerState, Playlist, QualityMode, RepeatMode,
-    SortOrder, SubView, Track, VizStyle, sanitize_key,
+    Axis3D, GlobalVolumeTarget, LayoutMode, MainTab, MiniCover, PlayerState, Playlist,
+    QualityMode, RepeatMode, SortOrder, SubView, Track, VizStyle, sanitize_key,
 };
+use crate::mpris::{MprisCommand, MprisHandle, MprisSnapshot};
 use crate::mpv::{MpvController, MpvEvent};
+use crate::niri_noctalia;
 use crate::render3d::{Cover3DAnim, CoverTexture};
 use crate::soundcloud::SoundCloudClient;
 
@@ -35,6 +37,37 @@ pub enum InputMode {
 pub enum SettingsField {
     Username,
     Browser,
+    GlobalVolUp,
+    GlobalVolDown,
+    GlobalVolMute,
+    GlobalVolTarget,
+    NoctaliaOsd,
+}
+
+impl SettingsField {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Username => Self::Browser,
+            Self::Browser => Self::GlobalVolUp,
+            Self::GlobalVolUp => Self::GlobalVolDown,
+            Self::GlobalVolDown => Self::GlobalVolMute,
+            Self::GlobalVolMute => Self::GlobalVolTarget,
+            Self::GlobalVolTarget => Self::NoctaliaOsd,
+            Self::NoctaliaOsd => Self::Username,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Username => Self::NoctaliaOsd,
+            Self::Browser => Self::Username,
+            Self::GlobalVolUp => Self::Browser,
+            Self::GlobalVolDown => Self::GlobalVolUp,
+            Self::GlobalVolMute => Self::GlobalVolDown,
+            Self::GlobalVolTarget => Self::GlobalVolMute,
+            Self::NoctaliaOsd => Self::GlobalVolTarget,
+        }
+    }
 }
 
 /// Interactive click hitboxes recorded during rendering for mouse support.
@@ -97,12 +130,14 @@ pub enum AppEvent {
     StatusMessage(String),
     ErrorMessage(String),
     Mpv(MpvEvent),
+    Mpris(MprisCommand),
 }
 
 pub struct App {
     pub config: Config,
     pub cache: CacheManager,
     pub mpv: Option<MpvController>,
+    pub mpris: Option<MprisHandle>,
     pub event_tx: mpsc::UnboundedSender<AppEvent>,
     pub event_rx: mpsc::UnboundedReceiver<AppEvent>,
     cover_sem: Arc<Semaphore>,
@@ -165,6 +200,11 @@ pub struct App {
     // Settings modal fields
     pub settings_username: String,
     pub settings_browser: String,
+    pub settings_vol_up: String,
+    pub settings_vol_down: String,
+    pub settings_vol_mute: String,
+    pub settings_vol_target: GlobalVolumeTarget,
+    pub settings_noctalia_osd: bool,
     pub settings_field: SettingsField,
 
     // Status & lifecycle
@@ -172,6 +212,8 @@ pub struct App {
     pub last_error: Option<String>,
     pub is_error_status: bool,
     pub last_tick: Instant,
+    last_mpris_sync: Instant,
+    niri_window_id: Option<u64>,
     pub should_quit: bool,
     pub hitboxes: UiHitboxes,
     last_click: Option<(Instant, usize)>,
@@ -219,6 +261,38 @@ impl App {
             let _ = ev_tx_dev.send(AppEvent::AudioDeviceDetected(dev));
         });
 
+        // MPRIS2 D-Bus bridge (for Noctalia media popup, cover art, lockscreen & media keys)
+        let (mpris_tx, mut mpris_rx) = mpsc::unbounded_channel();
+        let ev_tx_mpris = event_tx.clone();
+        tokio::spawn(async move {
+            while let Some(cmd) = mpris_rx.recv().await {
+                if ev_tx_mpris.send(AppEvent::Mpris(cmd)).is_err() {
+                    break;
+                }
+            }
+        });
+        let mpris = if !cfg!(test) {
+            MprisHandle::start(mpris_tx).await
+        } else {
+            None
+        };
+
+        let niri_window_id = if !cfg!(test) {
+            niri_noctalia::capture_focused_window_id().await
+        } else {
+            None
+        };
+
+        if !cfg!(test)
+            && niri_noctalia::is_niri_session()
+            && niri_noctalia::niri_binds_file().is_some_and(|p| !p.exists())
+        {
+            let cfg_clone = config.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = niri_noctalia::sync_niri_binds(&cfg_clone);
+            });
+        }
+
         let cached_audio_keys = cache.list_cached_audio_keys();
         let placeholder_img = CoverTexture::placeholder_image();
         let placeholder_cover = CoverTexture::from_dynamic(&placeholder_img);
@@ -230,11 +304,17 @@ impl App {
         let cover_anim = Cover3DAnim::new(config.rotation_speed);
         let settings_username = config.clean_username();
         let settings_browser = config.cookies_arg().unwrap_or_default();
+        let settings_vol_up = config.global_vol_up.clone();
+        let settings_vol_down = config.global_vol_down.clone();
+        let settings_vol_mute = config.global_vol_mute.clone();
+        let settings_vol_target = config.global_vol_target;
+        let settings_noctalia_osd = config.noctalia_osd;
 
         let mut app = Self {
             config,
             cache,
             mpv,
+            mpris,
             event_tx,
             event_rx,
             cover_sem: Arc::new(Semaphore::new(4)),
@@ -284,11 +364,18 @@ impl App {
             audio_device: "PipeWire".to_string(),
             settings_username,
             settings_browser,
+            settings_vol_up,
+            settings_vol_down,
+            settings_vol_mute,
+            settings_vol_target,
+            settings_noctalia_osd,
             settings_field: SettingsField::Username,
             status_message: "Готово".to_string(),
             last_error: None,
             is_error_status: false,
             last_tick: Instant::now(),
+            last_mpris_sync: Instant::now(),
+            niri_window_id,
             should_quit: false,
             hitboxes: UiHitboxes::default(),
             last_click: None,
@@ -354,6 +441,11 @@ impl App {
                 .update(self.player.is_playing, self.player.is_paused, dt);
         self.viz_bars = *bars;
         self.viz_peaks = *peaks;
+
+        if self.last_mpris_sync.elapsed() >= Duration::from_millis(700) {
+            self.last_mpris_sync = now;
+            self.sync_mpris();
+        }
     }
 
     /// Process all queued async background events.
@@ -499,6 +591,13 @@ impl App {
                 if matches_preview || matches_playing {
                     self.active_ratatui_cover = Some(self.picker.new_resize_protocol(image));
                 }
+                if self
+                    .current_track
+                    .as_ref()
+                    .is_some_and(|t| t.id == track_id)
+                {
+                    self.sync_mpris();
+                }
             }
             AppEvent::TrackArtworkResolved {
                 track_id,
@@ -574,7 +673,13 @@ impl App {
             AppEvent::Mpv(mpv_ev) => match mpv_ev {
                 MpvEvent::Ready => {}
                 MpvEvent::StateUpdated(st) => {
+                    let important_change = st.is_playing != self.player.is_playing
+                        || st.is_paused != self.player.is_paused
+                        || (st.duration - self.player.duration).abs() > 0.5;
                     self.player = st;
+                    if important_change {
+                        self.sync_mpris();
+                    }
                 }
                 MpvEvent::TrackEndedEof => {
                     self.advance_on_eof();
@@ -584,7 +689,123 @@ impl App {
                     self.status_message = err;
                 }
             },
+            AppEvent::Mpris(cmd) => self.handle_mpris_command(cmd),
         }
+    }
+
+    fn handle_mpris_command(&mut self, cmd: MprisCommand) {
+        match cmd {
+            MprisCommand::Play => {
+                if let Some(mpv) = &self.mpv {
+                    mpv.set_pause(false);
+                }
+            }
+            MprisCommand::Pause => {
+                if let Some(mpv) = &self.mpv {
+                    mpv.set_pause(true);
+                }
+            }
+            MprisCommand::PlayPause => self.toggle_pause(),
+            MprisCommand::Next => self.play_next(),
+            MprisCommand::Previous => self.play_prev(),
+            MprisCommand::Stop => {
+                if let Some(mpv) = &self.mpv {
+                    mpv.stop();
+                }
+            }
+            MprisCommand::SeekOffset(d) => self.seek_relative(d),
+            MprisCommand::SetPositionSecs(pos) => {
+                if let Some(mpv) = &self.mpv {
+                    mpv.seek_absolute(pos);
+                }
+                self.player.time_pos = pos.max(0.0);
+                if let Some(mpris) = &self.mpris {
+                    mpris.emit_seeked(pos);
+                }
+            }
+            MprisCommand::SetVolume(vol) => {
+                let clamped = vol.clamp(0.0, 100.0);
+                self.player.volume = clamped;
+                if let Some(mpv) = &self.mpv {
+                    mpv.set_volume(clamped);
+                }
+                if self.config.noctalia_osd && !cfg!(test) {
+                    niri_noctalia::show_volume_osd(clamped);
+                }
+                self.sync_mpris();
+            }
+            MprisCommand::SetShuffle(s) => {
+                self.shuffle = s;
+                self.status_message = if s {
+                    "Shuffle: включён".to_string()
+                } else {
+                    "Shuffle: выключен".to_string()
+                };
+                self.sync_mpris();
+            }
+            MprisCommand::SetLoopStatus(ls) => {
+                self.repeat = match ls.as_str() {
+                    "None" => RepeatMode::Off,
+                    "Track" => RepeatMode::One,
+                    _ => RepeatMode::All,
+                };
+                self.status_message = format!("Повтор: {}", self.repeat.label());
+                self.sync_mpris();
+            }
+            MprisCommand::Raise => {
+                if let Some(id) = self.niri_window_id {
+                    niri_noctalia::focus_window(id);
+                }
+            }
+            MprisCommand::Quit => self.should_quit = true,
+        }
+    }
+
+    fn sync_mpris(&self) {
+        let Some(mpris) = &self.mpris else {
+            return;
+        };
+        let (title, artist, album, track_id, art_url) = if let Some(cur) = &self.current_track {
+            let uri = self
+                .cache
+                .mpris_cover_uri(&cur.id, cur.thumbnail_url.as_deref());
+            (
+                cur.title.clone(),
+                cur.artist.clone(),
+                cur.album.clone().unwrap_or_default(),
+                cur.id.clone(),
+                uri,
+            )
+        } else {
+            (
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                None,
+            )
+        };
+        let loop_status = match self.repeat {
+            RepeatMode::Off => "None",
+            RepeatMode::All => "Playlist",
+            RepeatMode::One => "Track",
+        }
+        .to_string();
+
+        mpris.update(MprisSnapshot {
+            title,
+            artist,
+            album,
+            track_id,
+            art_url,
+            length_secs: self.player.duration.max(0.0),
+            position_secs: self.player.time_pos.max(0.0),
+            volume: self.player.volume,
+            is_playing: self.player.is_playing,
+            is_paused: self.player.is_paused,
+            shuffle: self.shuffle,
+            loop_status,
+        });
     }
 
     /// Active cover texture for the 3D spinning renderer:
@@ -911,10 +1132,12 @@ impl App {
                 } else {
                     "Shuffle: выключен".to_string()
                 };
+                self.sync_mpris();
             }
             KeyCode::Char('l') => {
                 self.repeat = self.repeat.next();
                 self.status_message = format!("Повтор: {}", self.repeat.label());
+                self.sync_mpris();
             }
 
             // Reference visual art controls: v (3D axis), g (HD quality), e (Visualizer), w (layout), o (sort)
@@ -966,8 +1189,7 @@ impl App {
 
             // Settings & Help modals
             KeyCode::Char('c') => {
-                self.settings_username = self.config.clean_username();
-                self.settings_browser = self.config.cookies_arg().unwrap_or_default();
+                self.load_settings_draft_from_config();
                 self.settings_field = SettingsField::Username;
                 self.input_mode = InputMode::Settings;
             }
@@ -1024,30 +1246,78 @@ impl App {
         }
     }
 
+    fn load_settings_draft_from_config(&mut self) {
+        self.settings_username = self.config.clean_username();
+        self.settings_browser = self.config.cookies_arg().unwrap_or_default();
+        self.settings_vol_up = self.config.global_vol_up.clone();
+        self.settings_vol_down = self.config.global_vol_down.clone();
+        self.settings_vol_mute = self.config.global_vol_mute.clone();
+        self.settings_vol_target = self.config.global_vol_target;
+        self.settings_noctalia_osd = self.config.noctalia_osd;
+    }
+
     fn handle_settings_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
                 self.input_mode = InputMode::Normal;
             }
-            KeyCode::Tab | KeyCode::Down | KeyCode::Up => {
-                self.settings_field = match self.settings_field {
-                    SettingsField::Username => SettingsField::Browser,
-                    SettingsField::Browser => SettingsField::Username,
-                };
+            KeyCode::Tab | KeyCode::Down => {
+                self.settings_field = self.settings_field.next();
             }
+            KeyCode::BackTab | KeyCode::Up => {
+                self.settings_field = self.settings_field.prev();
+            }
+            KeyCode::Left | KeyCode::Right => match self.settings_field {
+                SettingsField::GlobalVolTarget => {
+                    self.settings_vol_target = self.settings_vol_target.toggle();
+                }
+                SettingsField::NoctaliaOsd => {
+                    self.settings_noctalia_osd = !self.settings_noctalia_osd;
+                }
+                _ => {}
+            },
+            KeyCode::Char(' ') => match self.settings_field {
+                SettingsField::GlobalVolTarget => {
+                    self.settings_vol_target = self.settings_vol_target.toggle();
+                }
+                SettingsField::NoctaliaOsd => {
+                    self.settings_noctalia_osd = !self.settings_noctalia_osd;
+                }
+                _ => {}
+            },
             KeyCode::Enter => {
+                let prev_user = self.config.clean_username();
+                let prev_browser = self.config.cookies_arg();
+
                 self.config.username = self.settings_username.trim().to_string();
                 let b = self.settings_browser.trim().to_string();
                 self.config.cookies_browser = if b.is_empty() { None } else { Some(b) };
+                self.config.global_vol_up = self.settings_vol_up.trim().to_string();
+                self.config.global_vol_down = self.settings_vol_down.trim().to_string();
+                self.config.global_vol_mute = self.settings_vol_mute.trim().to_string();
+                self.config.global_vol_target = self.settings_vol_target;
+                self.config.noctalia_osd = self.settings_noctalia_osd;
                 self.config.axis_3d = self.axis_3d;
                 self.config.quality = self.quality_mode;
                 self.config.visualizer = self.viz_style;
                 self.config.layout = self.layout_mode;
 
+                if !cfg!(test) {
+                    if let Err(e) = niri_noctalia::sync_niri_binds(&self.config) {
+                        self.is_error_status = true;
+                        self.status_message = e.to_string();
+                        return;
+                    }
+                }
+
                 match self.config.save() {
                     Ok(()) => {
                         self.is_error_status = false;
-                        self.status_message = "Настройки сохранены в ~/.config/sc-tui/config.toml".to_string();
+                        self.status_message = if !cfg!(test) && niri_noctalia::is_niri_session() {
+                            "Настройки сохранены + хоткеи Niri обновлены".to_string()
+                        } else {
+                            "Настройки сохранены в ~/.config/sc-tui/config.toml".to_string()
+                        };
                     }
                     Err(e) => {
                         self.is_error_status = true;
@@ -1056,7 +1326,9 @@ impl App {
                 }
                 self.input_mode = InputMode::Normal;
 
-                if self.config.has_username() {
+                let profile_changed = prev_user != self.config.clean_username()
+                    || prev_browser != self.config.cookies_arg();
+                if self.config.has_username() && (profile_changed || self.likes.is_empty()) {
                     self.fetch_likes(true);
                     self.fetch_playlists(true);
                 }
@@ -1068,10 +1340,24 @@ impl App {
                 SettingsField::Browser => {
                     self.settings_browser.pop();
                 }
+                SettingsField::GlobalVolUp => {
+                    self.settings_vol_up.pop();
+                }
+                SettingsField::GlobalVolDown => {
+                    self.settings_vol_down.pop();
+                }
+                SettingsField::GlobalVolMute => {
+                    self.settings_vol_mute.pop();
+                }
+                SettingsField::GlobalVolTarget | SettingsField::NoctaliaOsd => {}
             },
             KeyCode::Char(c) => match self.settings_field {
                 SettingsField::Username => self.settings_username.push(c),
                 SettingsField::Browser => self.settings_browser.push(c),
+                SettingsField::GlobalVolUp => self.settings_vol_up.push(c),
+                SettingsField::GlobalVolDown => self.settings_vol_down.push(c),
+                SettingsField::GlobalVolMute => self.settings_vol_mute.push(c),
+                SettingsField::GlobalVolTarget | SettingsField::NoctaliaOsd => {}
             },
             _ => {}
         }
@@ -1110,6 +1396,10 @@ impl App {
                         let target = (ratio.clamp(0.0, 1.0)) * self.player.duration;
                         if let Some(mpv) = &self.mpv {
                             mpv.seek_absolute(target);
+                        }
+                        self.player.time_pos = target;
+                        if let Some(mpris) = &self.mpris {
+                            mpris.emit_seeked(target);
                         }
                     }
                 } else if rect_contains(self.hitboxes.list_area, col, row) {
@@ -1274,6 +1564,7 @@ impl App {
 
         // Quietly pre-cache the next track in queue so transitions don't stall on slow internet
         self.precache_next_in_queue();
+        self.sync_mpris();
     }
 
     pub fn is_track_audio_cached(&self, track_id: &str) -> bool {
@@ -1425,6 +1716,11 @@ impl App {
         if let Some(mpv) = &self.mpv {
             mpv.seek_relative(delta);
         }
+        let next_pos = (self.player.time_pos + delta).max(0.0);
+        self.player.time_pos = next_pos;
+        if let Some(mpris) = &self.mpris {
+            mpris.emit_seeked(next_pos);
+        }
     }
 
     fn adjust_volume(&mut self, delta: f64) {
@@ -1433,6 +1729,10 @@ impl App {
         if let Some(mpv) = &self.mpv {
             mpv.set_volume(next);
         }
+        if self.config.noctalia_osd && !cfg!(test) {
+            niri_noctalia::show_volume_osd(next);
+        }
+        self.sync_mpris();
     }
 
     // -------------------------------------------------------------------------
@@ -1443,8 +1743,7 @@ impl App {
         // Reload config.toml from disk so edits made outside sc-tui take effect on `r`
         if let Ok(fresh_cfg) = Config::load_or_create() {
             self.config = fresh_cfg;
-            self.settings_username = self.config.clean_username();
-            self.settings_browser = self.config.cookies_arg().unwrap_or_default();
+            self.load_settings_draft_from_config();
         }
         self.last_error = None;
         self.is_error_status = false;
