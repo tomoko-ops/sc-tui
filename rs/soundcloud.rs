@@ -180,6 +180,18 @@ impl SoundCloudClient {
         Self::fetch_tracks_from_url(&search_expr, cookies_browser).await
     }
 
+    /// Find the closest matching public YouTube / YouTube Music stream for a SoundCloud track
+    /// that could not be played directly (e.g. SoundCloud DRM / Go+ encrypted-hls).
+    pub async fn find_youtube_fallback(track: &Track) -> Option<String> {
+        let query = build_fallback_search_query(&track.artist, &track.title);
+        if query.is_empty() {
+            return None;
+        }
+        let search_expr = format!("ytsearch5:{query}");
+        let root = Self::run_yt_dlp_json(&search_expr, None, true).await.ok()?;
+        pick_best_youtube_match(&root, track)
+    }
+
     /// Fetch full metadata (including high-res artwork URL) for a single track if missing.
     pub async fn fetch_single_track_artwork(
         track_url: &str,
@@ -642,6 +654,127 @@ fn simple_hash(s: &str) -> u64 {
     h
 }
 
+/// Build an accurate YouTube search query from SoundCloud track metadata.
+/// If the title already looks like `"Artist - Track"` (common on SoundCloud reuploads),
+/// avoid polluting the query with a random reuploader handle.
+pub fn build_fallback_search_query(artist: &str, title: &str) -> String {
+    let t = title.trim();
+    let a = artist.trim();
+    if t.is_empty() || t == "Без названия" {
+        return a.to_string();
+    }
+    let t_low = t.to_lowercase();
+    let a_low = a.to_lowercase();
+    let has_artist_sep = t.contains(" - ") || t.contains(" — ") || t.contains(" – ");
+    if a.is_empty()
+        || a.eq_ignore_ascii_case("SoundCloud")
+        || has_artist_sep
+        || (!a_low.is_empty() && t_low.contains(&a_low))
+    {
+        t.to_string()
+    } else {
+        format!("{a} {t}")
+    }
+}
+
+/// Pick the best YouTube candidate from `ytsearch5` results by matching duration,
+/// prioritizing official `- Topic` uploads, and penalizing mismatched covers/reactions/loops.
+pub fn pick_best_youtube_match(root: &Value, track: &Track) -> Option<String> {
+    let entries = root.get("entries").and_then(Value::as_array)?;
+    let target_title_low = track.title.to_lowercase();
+    let target_artist_low = track.artist.to_lowercase();
+
+    let mut best: Option<(i64, String)> = None;
+
+    for item in entries.iter().filter(|v| !v.is_null()) {
+        let Some(raw_url) = item
+            .get("webpage_url")
+            .or_else(|| item.get("url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+            raw_url.to_string()
+        } else {
+            format!("https://www.youtube.com/watch?v={raw_url}")
+        };
+
+        let cand_title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        let cand_channel = item
+            .get("channel")
+            .or_else(|| item.get("uploader"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let cand_channel_low = cand_channel.to_lowercase();
+        let cand_dur = item.get("duration").and_then(Value::as_f64);
+
+        let mut score: i64 = 0;
+
+        // 1) Duration closeness is the strongest signal against full albums, loops, or shorts
+        if let (Some(target_d), Some(d)) = (track.duration, cand_dur) {
+            if target_d > 5.0 && d > 0.0 {
+                let diff = (target_d - d).abs();
+                if diff <= 3.0 {
+                    score += 80;
+                } else if diff <= 8.0 {
+                    score += 55;
+                } else if diff <= 20.0 {
+                    score += 20;
+                } else if diff <= 45.0 {
+                    score -= 20;
+                } else {
+                    score -= 90;
+                }
+            }
+        }
+
+        // 2) Official YouTube Music `- Topic` channels have clean studio audio
+        if cand_channel.ends_with(" - Topic") {
+            score += 40;
+        }
+
+        // 3) Title & artist overlap
+        if !target_title_low.is_empty() && cand_title.contains(&target_title_low) {
+            score += 30;
+        }
+        if !target_artist_low.is_empty()
+            && !target_artist_low.eq_ignore_ascii_case("soundcloud")
+            && (cand_title.contains(&target_artist_low)
+                || cand_channel_low.contains(&target_artist_low))
+        {
+            score += 20;
+        }
+
+        // 4) Penalize unwanted variants unless explicitly present in the SoundCloud title
+        for noisy in [
+            "reaction",
+            "karaoke",
+            "instrumental",
+            "1 hour",
+            "10 hours",
+            "concert",
+            "live at",
+        ] {
+            if cand_title.contains(noisy) && !target_title_low.contains(noisy) {
+                score -= 50;
+            }
+        }
+
+        if best.as_ref().is_none_or(|(best_s, _)| score > *best_s) {
+            best = Some((score, url));
+        }
+    }
+
+    best.map(|(_, url)| url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,5 +814,52 @@ mod tests {
         );
         assert_eq!(tracks[1].id, "999");
         assert_eq!(tracks[1].artist, "some user");
+    }
+
+    #[test]
+    fn fallback_query_strips_reuploader_when_title_has_artist() {
+        assert_eq!(
+            build_fallback_search_query("røtten.boi", "Свидетельство О Смерти - Девушка Смерть"),
+            "Свидетельство О Смерти - Девушка Смерть"
+        );
+        assert_eq!(
+            build_fallback_search_query("emoslut666", "думал ли ты что такой будет жизнь"),
+            "emoslut666 думал ли ты что такой будет жизнь"
+        );
+    }
+
+    #[test]
+    fn picks_topic_match_with_matching_duration() {
+        let track = Track {
+            id: "2383793787".into(),
+            title: "думал ли ты что такой будет жизнь".into(),
+            artist: "emoslut666".into(),
+            url: "https://soundcloud.com/emoslut666-sc/dumal-li-ty-chto-takoj-budet".into(),
+            duration: Some(94.0),
+            thumbnail_url: None,
+            album: None,
+        };
+        let search_json = serde_json::json!({
+            "entries": [
+                {
+                    "id": "bad1",
+                    "title": "думал ли ты что такой будет жизнь (1 hour loop)",
+                    "channel": "Random Loops",
+                    "duration": 3600.0,
+                    "url": "https://www.youtube.com/watch?v=bad1"
+                },
+                {
+                    "id": "good1",
+                    "title": "думал ли ты что такой будет жизнь",
+                    "channel": "emosl4t696 - Topic",
+                    "duration": 94.0,
+                    "url": "https://www.youtube.com/watch?v=good1"
+                }
+            ]
+        });
+        assert_eq!(
+            pick_best_youtube_match(&search_json, &track).as_deref(),
+            Some("https://www.youtube.com/watch?v=good1")
+        );
     }
 }

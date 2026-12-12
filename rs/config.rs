@@ -18,6 +18,8 @@ pub struct Config {
     pub default_volume: f64,
     /// Show Noctalia volume OSD popup when changing volume inside sc-tui or via MPRIS
     pub noctalia_osd: bool,
+    /// Automatically fall back to public YouTube/YTM audio when a SoundCloud track is DRM/Go+ blocked
+    pub youtube_fallback: bool,
     /// Global Niri hotkey to raise volume anywhere (e.g. "Alt+Shift+Equal")
     pub global_vol_up: String,
     /// Global Niri hotkey to lower volume anywhere (e.g. "Alt+Shift+Minus")
@@ -51,6 +53,7 @@ impl Default for Config {
             cookies_browser: None,
             default_volume: 75.0,
             noctalia_osd: true,
+            youtube_fallback: true,
             global_vol_up: "Alt+Shift+Equal".to_string(),
             global_vol_down: "Alt+Shift+Minus".to_string(),
             global_vol_mute: "Alt+Shift+M".to_string(),
@@ -154,6 +157,9 @@ default_volume = {volume:.0}
 # Показывать всплывающий OSD-индикатор громкости Noctalia при изменении звука
 noctalia_osd = {noctalia_osd}
 
+# Автоматически искать трек на YouTube, если он защищён DRM (Go+) на SoundCloud
+youtube_fallback = {yt_fallback}
+
 # Глобальные горячие клавиши громкости в Niri (работают в любом окне; настраиваются также по `c`)
 global_vol_up = "{vol_up}"
 global_vol_down = "{vol_down}"
@@ -190,6 +196,7 @@ layout = "{layout:?}"
             browser_line = browser_line,
             volume = self.default_volume.clamp(0.0, 100.0),
             noctalia_osd = self.noctalia_osd,
+            yt_fallback = self.youtube_fallback,
             vol_up = self.global_vol_up,
             vol_down = self.global_vol_down,
             vol_mute = self.global_vol_mute,

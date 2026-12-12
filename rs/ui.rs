@@ -517,6 +517,12 @@ fn render_track_meta(f: &mut Frame<'_>, app: &App, area: Rect) {
             let base = app.player.format_badge();
             if app.playing_from_cache {
                 format!("{base} · кеш")
+            } else if app.playing_from_yt_fallback {
+                if app.is_track_audio_caching(&t.id) {
+                    format!("{base} · YT ↓")
+                } else {
+                    format!("{base} · YT")
+                }
             } else if app.is_track_audio_caching(&t.id) {
                 format!("{base} · ↓")
             } else {
@@ -1163,11 +1169,13 @@ fn push_mini_cover_spans(spans: &mut Vec<Span<'_>>, mini: MiniCover) {
 }
 
 fn render_footer(f: &mut Frame<'_>, app: &App, area: Rect) {
+    let show_fallback_status =
+        !app.is_error_status && app.status_message.starts_with("↻");
     let right_text = if app.is_error_status {
         let line = first_error_line(&app.status_message);
         let max_err = ((area.width as usize) * 3 / 5).max(36);
         format!("✖ {} ", truncate_str(line, max_err))
-    } else if app.loading_tracks {
+    } else if app.loading_tracks || show_fallback_status {
         format!("{} ", truncate_str(&app.status_message, 48))
     } else {
         format!("{} ", truncate_str(&app.audio_device, 36))

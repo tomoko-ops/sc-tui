@@ -126,6 +126,14 @@ pub enum AppEvent {
     AudioCacheFailed {
         track_id: String,
     },
+    YoutubeFallbackResolved {
+        track_id: String,
+        yt_url: String,
+    },
+    YoutubeFallbackFailed {
+        track_id: String,
+        reason: String,
+    },
     AudioDeviceDetected(String),
     StatusMessage(String),
     ErrorMessage(String),
@@ -147,6 +155,9 @@ pub struct App {
     pub cached_audio_keys: HashSet<String>,
     pub caching_audio_keys: HashSet<String>,
     pub playing_from_cache: bool,
+    pub playing_from_yt_fallback: bool,
+    yt_fallback_urls: HashMap<String, String>,
+    yt_fallback_attempted: HashSet<String>,
 
     // Navigation & data
     pub active_tab: MainTab,
@@ -322,6 +333,9 @@ impl App {
             cached_audio_keys,
             caching_audio_keys: HashSet::new(),
             playing_from_cache: false,
+            playing_from_yt_fallback: false,
+            yt_fallback_urls: HashMap::new(),
+            yt_fallback_attempted: HashSet::new(),
             active_tab: MainTab::Likes,
             sub_view: SubView::AllTracks,
             sort_order: SortOrder::Default,
@@ -657,6 +671,34 @@ impl App {
                 let key = sanitize_key(&track_id);
                 self.caching_audio_keys.remove(&key);
             }
+            AppEvent::YoutubeFallbackResolved { track_id, yt_url } => {
+                self.yt_fallback_urls
+                    .insert(track_id.clone(), yt_url.clone());
+                if let Some(cur) = self.current_track.clone() {
+                    if cur.id == track_id {
+                        self.playing_from_yt_fallback = true;
+                        self.is_error_status = false;
+                        self.status_message = format!("▶ [YT] {} — {}", cur.artist, cur.title);
+                        if let Some(mpv) = &self.mpv {
+                            mpv.load_url(yt_url.clone());
+                        }
+                        // Cache the working YouTube audio under the SoundCloud track ID for offline replay
+                        self.queue_audio_cache_url(&cur, yt_url, 4, false);
+                        self.sync_mpris();
+                    }
+                }
+            }
+            AppEvent::YoutubeFallbackFailed { track_id, reason } => {
+                if self
+                    .current_track
+                    .as_ref()
+                    .is_some_and(|t| t.id == track_id)
+                {
+                    self.player.is_buffering = false;
+                    self.is_error_status = true;
+                    self.status_message = reason;
+                }
+            }
             AppEvent::AudioDeviceDetected(dev) => {
                 self.audio_device = dev;
             }
@@ -685,6 +727,43 @@ impl App {
                     self.advance_on_eof();
                 }
                 MpvEvent::Error(err) => {
+                    if self.config.youtube_fallback
+                        && !self.playing_from_cache
+                        && !self.playing_from_yt_fallback
+                    {
+                        if let Some(track) = self.current_track.clone() {
+                            if !self.yt_fallback_attempted.contains(&track.id) {
+                                self.yt_fallback_attempted.insert(track.id.clone());
+                                self.is_error_status = false;
+                                self.player.is_buffering = true;
+                                self.status_message = format!(
+                                    "↻ SC DRM/ошибка → ищу на YouTube: {}...",
+                                    track.title
+                                );
+                                let tx = self.event_tx.clone();
+                                tokio::spawn(async move {
+                                    match SoundCloudClient::find_youtube_fallback(&track).await {
+                                        Some(yt_url) => {
+                                            let _ = tx.send(AppEvent::YoutubeFallbackResolved {
+                                                track_id: track.id,
+                                                yt_url,
+                                            });
+                                        }
+                                        None => {
+                                            let _ = tx.send(AppEvent::YoutubeFallbackFailed {
+                                                track_id: track.id,
+                                                reason: format!(
+                                                    "SC DRM: не найден аналог на YouTube ({})",
+                                                    track.title
+                                                ),
+                                            });
+                                        }
+                                    }
+                                });
+                                return;
+                            }
+                        }
+                    }
                     self.is_error_status = true;
                     self.status_message = err;
                 }
@@ -943,12 +1022,15 @@ impl App {
             if trimmed.is_empty() || list.iter().any(|p| p.url == trimmed) {
                 continue;
             }
-            let title = trimmed
-                .trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .unwrap_or("Плейлист")
-                .replace('-', " ");
+            let path_no_query = trimmed.split('?').next().unwrap_or(trimmed).trim_end_matches('/');
+            let mut segs = path_no_query.rsplit('/');
+            let last_seg = segs.next().unwrap_or("Плейлист");
+            let name_seg = if last_seg.starts_with("s-") {
+                segs.next().unwrap_or(last_seg)
+            } else {
+                last_seg
+            };
+            let title = name_seg.replace('-', " ");
             list.push(Playlist {
                 id: format!("extra_{i}"),
                 title,
@@ -1541,13 +1623,23 @@ impl App {
         }
 
         // Play straight from local audio cache if already saved (0ms, works offline!),
-        // otherwise stream in mpv AND save to ~/.cache/sc-tui/audio/ in the background.
+        // or memoized YouTube fallback URL if SoundCloud DRM was already detected,
+        // otherwise stream SoundCloud in mpv AND save to ~/.cache/sc-tui/audio/ in the background.
+        self.playing_from_yt_fallback = false;
+        self.yt_fallback_attempted.remove(&track.id);
+
         let playback_target = if let Some(local_path) = self.cache.find_cached_audio(&track.id) {
             self.cache.touch_cached_audio(&local_path);
             self.playing_from_cache = true;
             self.cached_audio_keys.insert(sanitize_key(&track.id));
             self.status_message = format!("▶ [кеш] {} — {}", track.artist, track.title);
             local_path.to_string_lossy().to_string()
+        } else if let Some(yt_url) = self.yt_fallback_urls.get(&track.id).cloned() {
+            self.playing_from_cache = false;
+            self.playing_from_yt_fallback = true;
+            self.status_message = format!("▶ [YT] {} — {}", track.artist, track.title);
+            self.queue_audio_cache_url(&track, yt_url.clone(), 4, false);
+            yt_url
         } else {
             self.playing_from_cache = false;
             // Give mpv a 4s head-start on weak connections so initial playback buffers cleanly first
@@ -1591,6 +1683,22 @@ impl App {
     }
 
     fn queue_audio_cache(&mut self, track: &Track, delay_secs: u64) {
+        let url = self
+            .yt_fallback_urls
+            .get(&track.id)
+            .cloned()
+            .unwrap_or_else(|| track.url.clone());
+        let allow_yt_fallback = self.config.youtube_fallback && url.contains("soundcloud.com");
+        self.queue_audio_cache_url(track, url, delay_secs, allow_yt_fallback);
+    }
+
+    fn queue_audio_cache_url(
+        &mut self,
+        track: &Track,
+        url: String,
+        delay_secs: u64,
+        allow_yt_fallback: bool,
+    ) {
         let key = sanitize_key(&track.id);
         if self.cached_audio_keys.contains(&key) || self.caching_audio_keys.contains(&key) {
             return;
@@ -1600,10 +1708,14 @@ impl App {
         let cache = self.cache.clone();
         let tx = self.event_tx.clone();
         let sem = Arc::clone(&self.audio_dl_sem);
+        let track_clone = track.clone();
         let track_id = track.id.clone();
         let track_title = track.title.clone();
-        let url = track.url.clone();
-        let browser = self.config.cookies_arg();
+        let browser = if url.contains("soundcloud.com") {
+            self.config.cookies_arg()
+        } else {
+            None
+        };
         let max_mb = self.config.audio_cache_max_mb;
 
         tokio::spawn(async move {
@@ -1623,6 +1735,24 @@ impl App {
                         track_id,
                         track_title,
                     });
+                }
+                Err(_) if allow_yt_fallback => {
+                    if let Some(yt_url) =
+                        SoundCloudClient::find_youtube_fallback(&track_clone).await
+                    {
+                        if cache
+                            .download_audio_to_cache(&track_id, &yt_url, None, max_mb)
+                            .await
+                            .is_ok()
+                        {
+                            let _ = tx.send(AppEvent::AudioCached {
+                                track_id,
+                                track_title,
+                            });
+                            return;
+                        }
+                    }
+                    let _ = tx.send(AppEvent::AudioCacheFailed { track_id });
                 }
                 Err(_) => {
                     let _ = tx.send(AppEvent::AudioCacheFailed { track_id });
